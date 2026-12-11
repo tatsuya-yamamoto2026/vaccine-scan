@@ -1,0 +1,214 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>当日認証（テスト）</title>
+<script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js"></script>
+<style>
+  body { font-family: -apple-system, "Hiragino Sans", "Noto Sans JP", sans-serif; margin: 0; background: #111; color: #fff; }
+  .wrap { max-width: 640px; margin: 0 auto; padding: 16px; }
+  h1 { font-size: 20px; margin: 4px 0 12px; display: flex; justify-content: space-between; align-items: center; }
+  h1 a { font-size: 13px; color: #8ab4f8; font-weight: 400; cursor: pointer; }
+  .view { position: relative; background: #000; border-radius: 12px; overflow: hidden; aspect-ratio: 4 / 3; }
+  video { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .frame { position: absolute; inset: 15%; border: 3px solid rgba(255,255,255,.7); border-radius: 12px; pointer-events: none; }
+  #overlay { position: absolute; inset: 0; display: none; flex-direction: column; align-items: center; justify-content: center; text-align: center; padding: 16px; }
+  #overlay .big { font-size: 40px; font-weight: 800; }
+  #overlay .info { font-size: 20px; margin-top: 10px; line-height: 1.5; }
+  .ok { background: rgba(46,125,50,.95); }
+  .warn { background: rgba(239,108,0,.95); }
+  .ng { background: rgba(198,40,40,.95); }
+  .busy { background: rgba(0,0,0,.75); }
+  button, .filebtn { display: block; width: 100%; box-sizing: border-box; margin-top: 12px; padding: 14px; font-size: 17px; font-weight: 600; border: 0; border-radius: 8px; background: #1a73e8; color: #fff; text-align: center; }
+  .filebtn { background: #444; }
+  input { width: 100%; box-sizing: border-box; font-size: 20px; padding: 12px; border-radius: 8px; border: 1px solid #555; background: #222; color: #fff; letter-spacing: 2px; }
+  #status { margin-top: 10px; font-size: 14px; color: #bbb; min-height: 1.4em; }
+  #keyPanel { background: #222; border-radius: 12px; padding: 16px; display: none; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>当日認証（テスト）<a onclick="showKeyPanel()">受付キー設定</a></h1>
+
+  <div id="keyPanel">
+    <div style="margin-bottom:8px">受付キー（8桁）を入力してください</div>
+    <input id="keyInput" inputmode="numeric" maxlength="8" autocomplete="off">
+    <button onclick="saveKey()">保存して接続確認</button>
+    <div id="keyMsg" style="margin-top:8px;font-size:14px"></div>
+  </div>
+
+  <div id="main">
+    <div class="view">
+      <video id="video" playsinline muted></video>
+      <div class="frame"></div>
+      <div id="overlay"><div class="big" id="ovBig"></div><div class="info" id="ovInfo"></div></div>
+    </div>
+    <button id="startBtn" onclick="startCamera()">カメラを起動</button>
+    <label class="filebtn">写真を撮って読み取る（予備）
+      <input id="file" type="file" accept="image/*" capture="environment" style="display:none" onchange="readFile(this)">
+    </label>
+    <div id="status"></div>
+  </div>
+</div>
+<canvas id="canvas" style="display:none"></canvas>
+
+<script>
+  // ▼ GASのウェブアプリURL（/exec で終わるもの）
+  const GAS_URL = 'https://script.google.com/macros/s/AKfycbwB0C2knfpZrZBkehMfCfumK8ynikB6fSUvfAx3syKNhCn2xzqdZPmPKtN5lZ2TQNzKTQ/exec';
+
+  const $ = id => document.getElementById(id);
+  const video = $('video'), canvas = $('canvas');
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  let scanning = false, busy = false, lastText = '', lastTime = 0;
+
+  // ---- 受付キー ----
+  function getKey() { try { return localStorage.getItem('scanKey') || ''; } catch (e) { return window._key || ''; } }
+  function setKey(k) { try { localStorage.setItem('scanKey', k); } catch (e) { window._key = k; } }
+
+  function showKeyPanel() {
+    $('keyPanel').style.display = 'block';
+    $('main').style.display = 'none';
+    $('keyInput').value = getKey();
+  }
+
+  async function saveKey() {
+    const k = $('keyInput').value.trim();
+    $('keyMsg').textContent = '確認中…';
+    try {
+      const res = await callGas({ action: 'ping', key: k });
+      if (res.status === 'pong') {
+        setKey(k);
+        $('keyMsg').textContent = '';
+        $('keyPanel').style.display = 'none';
+        $('main').style.display = 'block';
+        $('status').textContent = '接続OK。「カメラを起動」を押してください';
+      } else {
+        $('keyMsg').textContent = '受付キーが違います';
+      }
+    } catch (e) {
+      $('keyMsg').textContent = '接続できません（' + e.message + '）';
+    }
+  }
+
+  async function callGas(payload) {
+    // text/plain で送る（GASに直接POSTできる形式）
+    const r = await fetch(GAS_URL, { method: 'POST', body: JSON.stringify(payload) });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    return r.json();
+  }
+
+  // ---- カメラ ----
+  async function startCamera() {
+    $('status').textContent = 'カメラ起動中…';
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false });
+      video.srcObject = stream;
+      await video.play();
+      $('startBtn').style.display = 'none';
+      $('status').textContent = 'QRコードを枠内にかざしてください';
+      scanning = true;
+      requestAnimationFrame(tick);
+    } catch (e) {
+      $('status').textContent = 'カメラを起動できませんでした（' + e.name + '）。「写真を撮って読み取る」を使ってください。';
+    }
+  }
+
+  function tick() {
+    if (!scanning) return;
+    if (!busy && video.readyState === video.HAVE_ENOUGH_DATA) {
+      const scale = Math.min(1, 640 / video.videoWidth);
+      const w = Math.round(video.videoWidth * scale), h = Math.round(video.videoHeight * scale);
+      canvas.width = w; canvas.height = h;
+      ctx.drawImage(video, 0, 0, w, h);
+      const code = jsQR(ctx.getImageData(0, 0, w, h).data, w, h, { inversionAttempts: 'dontInvert' });
+      if (code && code.data) {
+        const now = Date.now();
+        // 同じコードを連続で読まないよう5秒間は無視
+        if (!(code.data === lastText && now - lastTime < 5000)) {
+          lastText = code.data; lastTime = now;
+          handle(code.data);
+        }
+      }
+    }
+    requestAnimationFrame(tick);
+  }
+
+  function readFile(input) {
+    const f = input.files && input.files[0];
+    if (!f) return;
+    const img = new Image();
+    img.onload = () => {
+      const scale = Math.min(1, 1200 / Math.max(img.width, img.height));
+      const w = Math.round(img.width * scale), h = Math.round(img.height * scale);
+      canvas.width = w; canvas.height = h;
+      ctx.drawImage(img, 0, 0, w, h);
+      const code = jsQR(ctx.getImageData(0, 0, w, h).data, w, h, { inversionAttempts: 'attemptBoth' });
+      URL.revokeObjectURL(img.src);
+      input.value = '';
+      if (code && code.data) handle(code.data);
+      else show('ng', '読み取れません', 'QRコードが画面中央に大きく写るように撮り直してください');
+    };
+    img.src = URL.createObjectURL(f);
+  }
+
+  // ---- 照合 ----
+  async function handle(text) {
+    busy = true;
+    show('busy', '照合中…', '');
+    try {
+      const res = await callGas({ action: 'verify', code: text, key: getKey() });
+      if (res.status === 'ok') {
+        beep(880);
+        show('ok', '認証完了', esc(res.name) + ' さん<br>職員番号 ' + esc(res.no));
+      } else if (res.status === 'already') {
+        beep(440);
+        show('warn', '認証済みです', esc(res.name) + ' さん（' + esc(res.no) + '）<br>' + esc(res.at) + ' に認証済み');
+      } else if (res.status === 'notfound') {
+        beep(220);
+        show('ng', '登録が見つかりません', '未登録、または再登録で古くなったQRコードです');
+      } else if (res.status === 'invalid') {
+        beep(220);
+        show('ng', '無効なコード', 'このシステムのQRコードではありません');
+      } else if (res.status === 'unauthorized') {
+        show('ng', '受付キーが違います', '右上の「受付キー設定」から入力し直してください');
+      } else {
+        show('ng', 'エラー', esc(res.message || res.status));
+      }
+    } catch (e) {
+      show('ng', '通信エラー', esc(e.message));
+    }
+    setTimeout(resume, 3000);
+  }
+
+  function resume() { $('overlay').style.display = 'none'; busy = false; }
+  $('overlay').addEventListener('click', resume);
+
+  function show(cls, big, infoHtml) {
+    const ov = $('overlay');
+    ov.className = cls;
+    ov.style.display = 'flex';
+    $('ovBig').textContent = big;
+    $('ovInfo').innerHTML = infoHtml;
+  }
+
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+
+  let audioCtx;
+  function beep(freq) {
+    try {
+      audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+      const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+      o.frequency.value = freq; g.gain.value = 0.15;
+      o.connect(g); g.connect(audioCtx.destination);
+      o.start(); o.stop(audioCtx.currentTime + 0.18);
+    } catch (e) {}
+  }
+
+  // 初回は受付キーの入力から
+  if (!getKey()) showKeyPanel();
+</script>
+</body>
+</html>
